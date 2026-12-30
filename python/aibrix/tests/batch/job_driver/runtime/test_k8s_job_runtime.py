@@ -16,12 +16,15 @@ delete it. Exercised against a fake BatchV1Api — no real cluster."""
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from kubernetes import client
 
+from aibrix.batch.batch_scheduler import BatchScheduler
 from aibrix.batch.job_driver.runtime.k8s_job import K8sJobHandle, K8sJobRuntime
 from aibrix.batch.job_entity import BatchJob, BatchJobEndpoint, BatchJobSpec
+from aibrix.context import InfrastructureContext
 
 
 class _FakeBatchV1Api:
@@ -40,12 +43,21 @@ class _FakeBatchV1Api:
     def add_job(self, namespace, name):
         self._existing.add((namespace, name))
 
-    def read_namespaced_job_status(self, name, namespace):
+    def patch_namespaced_job(self, name, namespace, body):
+        assert (namespace, name) in self._existing
+        assert body == {"spec": {"suspend": False}}
+
+    def read_namespaced_job_status(self, name, namespace, *, _request_timeout):
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
-        return SimpleNamespace(status=SimpleNamespace(conditions=self.conditions))
+        return SimpleNamespace(
+            metadata=SimpleNamespace(uid="job-uid"),
+            status=SimpleNamespace(active=1, ready=0, conditions=self.conditions),
+        )
 
-    def delete_namespaced_job(self, name, namespace, propagation_policy):
+    def delete_namespaced_job(
+        self, name, namespace, propagation_policy, *, _request_timeout
+    ):
         del propagation_policy
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
@@ -67,15 +79,30 @@ def _cond(type_, status="True", reason="", message=""):
     return SimpleNamespace(type=type_, status=status, reason=reason, message=message)
 
 
-def _runtime(api):
+def _pods(*phases):
+    return SimpleNamespace(
+        items=[SimpleNamespace(status=SimpleNamespace(phase=p)) for p in phases]
+    )
+
+
+def _runtime(
+    api, *, core_api=None, done_timeout_seconds=2, poll_interval_seconds=0, **kwargs
+):
+    if core_api is None:
+        core_api = Mock()
+        core_api.list_namespaced_pod.return_value = _pods()
     ctx = SimpleNamespace(
-        batch_v1_api=api, template_registry=None, profile_registry=None
+        batch_v1_api=api,
+        core_v1_api=core_api,
+        template_registry=None,
+        profile_registry=None,
     )
     return K8sJobRuntime(
         ctx,
         renderer=_FakeRenderer(),
-        done_timeout_seconds=2,
-        poll_interval_seconds=0,
+        done_timeout_seconds=done_timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+        **kwargs,
     )
 
 
@@ -103,6 +130,19 @@ async def test_provision_creates_suspended_job():
 
 
 @pytest.mark.asyncio
+async def test_already_unsuspended_job_starts_timer_at_creation():
+    runtime = _runtime(_FakeBatchV1Api())
+    runtime._renderer.render = Mock(
+        return_value={
+            "metadata": {"name": "batch-job-1", "namespace": "ns-x"},
+            "spec": {"suspend": False},
+        }
+    )
+    handle = await runtime._provision(_job(), "jid")
+    assert handle.unsuspended_at is not None
+
+
+@pytest.mark.asyncio
 async def test_build_runtime_ref_uses_job_handle_metadata():
     api = _FakeBatchV1Api()
     runtime = _runtime(api)
@@ -125,8 +165,12 @@ async def test_wait_until_done_complete():
     api = _FakeBatchV1Api()
     api.add_job("ns-x", "batch-job-1")
     api.conditions = [_cond("Complete")]
-    out = await _runtime(api)._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
+    core = Mock()
+    out = await _runtime(
+        api, core_api=core, startup_timeout_seconds=0
+    )._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
     assert out.succeeded is True
+    core.list_namespaced_pod.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -137,6 +181,71 @@ async def test_wait_until_done_failed():
     out = await _runtime(api)._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
     assert out.succeeded is False
     assert out.reason == "DeadlineExceeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phases", [[], ["Pending"]])
+async def test_pod_startup_timeout_releases_scheduler_slot(phases):
+    api = _FakeBatchV1Api()
+    core = Mock()
+    core.list_namespaced_pod.return_value = _pods(*phases)
+    rt = _runtime(
+        api, core_api=core, startup_timeout_seconds=0.05, poll_interval_seconds=5
+    )
+    job = _job()
+    rt._persist_runtime_ref = AsyncMock(return_value=(job, None))
+    results = []
+    second_started = asyncio.Event()
+
+    async def execute(job_id):
+        if job_id == "next":
+            second_started.set()
+            return
+        async with rt.session(job, job_id):
+            await rt.on_prepared()
+            results.append(await rt.await_completion())
+
+    manager = AsyncMock()
+    manager.get_job.return_value = None
+    manager.admit.return_value = SimpleNamespace(execute=execute)
+    manager.list_pending.return_value = manager.list_in_progress.return_value = []
+    scheduler = BatchScheduler(InfrastructureContext(), manager, pool_size=1)
+    scheduler.append_job("jid")
+    scheduler.append_job("next")
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(second_started.wait(), timeout=1)
+    finally:
+        await scheduler.stop()
+
+    assert len(results) == 1
+    assert not results[0].succeeded
+    assert results[0].reason == "PodStartupTimeout"
+    assert rt.active_handle.unsuspended_at is not None
+    assert api.deleted == ["batch-job-1"]
+    query = core.list_namespaced_pod.call_args.kwargs
+    assert query["namespace"] == "ns-x"
+    assert query["label_selector"] == "batch.kubernetes.io/controller-uid=job-uid"
+    assert query["_request_timeout"] == (5, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["Running", "Succeeded"])
+async def test_pod_start_disables_startup_timeout_but_keeps_completion_deadline(phase):
+    api = _FakeBatchV1Api()
+    api.add_job("ns-x", "batch-job-1")
+    core = Mock()
+    core.list_namespaced_pod.side_effect = [_pods("Pending"), _pods(phase)]
+    rt = _runtime(
+        api,
+        core_api=core,
+        startup_timeout_seconds=0.05,
+        done_timeout_seconds=0.1,
+        poll_interval_seconds=0.01,
+    )
+    with pytest.raises(TimeoutError, match="did not finish in time"):
+        await rt._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
+    assert core.list_namespaced_pod.call_count == 2
 
 
 @pytest.mark.asyncio

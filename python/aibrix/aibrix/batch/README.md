@@ -11,6 +11,17 @@ The batch processing system consists of several key components:
 - **JobDriver**: Bridge between job management and inference execution
 - **BatchWorker**: Script-based worker that runs in Kubernetes jobs
 
+## KubernetesJob startup timeout
+
+Once a Kubernetes Job is unsuspended, its first Pod has 15 minutes to
+reach `Running`. A Job created unsuspended starts this timer immediately.
+If no Pod starts, including when Kubernetes cannot create a Pod, the
+runtime reports `PodStartupTimeout` and the normal cleanup path deletes
+the Job. The scheduler can then admit another batch.
+
+Startup counts toward the existing 24-hour completion timeout. Once a
+Pod starts, model loading and inference can use the remaining time.
+
 ## Worker Architecture
 
 The `worker.py` script implements a **sidecar pattern** where:

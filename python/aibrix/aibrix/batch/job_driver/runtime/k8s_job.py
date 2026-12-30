@@ -23,13 +23,14 @@ Phases (the ``Runtime`` contract, plus the self-hosting hooks the base driver
 calls — ``on_prepared`` and ``await_completion``):
   * provision   -> render the Job manifest + create_namespaced_job (suspended)
   * on_prepared -> un-suspend the Job once output files exist (worker starts)
-  * await_completion -> POLL read_namespaced_job_status until a terminal
+  * await_completion -> watch for Pod startup and poll for a terminal Job
                         condition (Complete / Failed)
   * teardown    -> delete_namespaced_job
 
-The manifest renders ``spec.suspend=True``; un-suspending happens in
-``on_prepared`` after the driver's prepare phase. Reuses ``JobManifestRenderer``
-verbatim. Registers under the ``KubernetesJob`` provider key.
+Jobs with prepared output files can start immediately. Otherwise,
+``on_prepared`` un-suspends the Job after the driver's prepare phase.
+Reuses ``JobManifestRenderer`` verbatim. Registers under the ``KubernetesJob``
+provider key.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ from aibrix.logger import init_logger
 logger = init_logger(__name__)
 
 _TERMINAL_CONDITIONS = ("Complete", "Failed")
+_REQUEST_TIMEOUT = (5, 10)  # Kubernetes connect and read timeouts in seconds.
 
 
 @dataclass
@@ -66,6 +68,7 @@ class K8sJobHandle:
 
     namespace: str
     job_name: str
+    unsuspended_at: Optional[float] = None
 
 
 @dataclass
@@ -93,6 +96,7 @@ class K8sJobRuntime(RuntimeBase):
         renderer: Optional[JobManifestRenderer] = None,
         done_timeout_seconds: float = 24 * 3600,
         poll_interval_seconds: float = 5.0,
+        startup_timeout_seconds: float = 15 * 60,
     ) -> None:
         super().__init__(context)
         self._renderer = renderer or JobManifestRenderer(
@@ -101,6 +105,10 @@ class K8sJobRuntime(RuntimeBase):
         self._batch_v1_api = (
             getattr(context, "batch_v1_api", None) or k8s_client.BatchV1Api()
         )
+        self._core_v1_api = (
+            getattr(context, "core_v1_api", None) or k8s_client.CoreV1Api()
+        )
+        self._startup_timeout = startup_timeout_seconds
         self._done_timeout = done_timeout_seconds
         self._poll_interval = poll_interval_seconds
         self._active_handle: Optional[K8sJobHandle] = None
@@ -158,6 +166,8 @@ class K8sJobRuntime(RuntimeBase):
             namespace=handle.namespace,
             body=manifest,
         )
+        if not manifest["spec"].get("suspend", False):
+            handle.unsuspended_at = asyncio.get_running_loop().time()
         logger.info(  # type: ignore[call-arg]
             "Created k8s Job", job_id=job_id, job_name=handle.job_name
         )
@@ -174,12 +184,34 @@ class K8sJobRuntime(RuntimeBase):
             namespace=handle.namespace,
             body={"spec": {"suspend": False}},
         )
+        if handle.unsuspended_at is None:
+            handle.unsuspended_at = asyncio.get_running_loop().time()
+
+    async def _pod_started(self, job: Any, namespace: str) -> bool:
+        # Job.status.active counts Pending Pods too. Scope the lookup to this
+        # Job's UID so Pods left by a previous Job of the same name don't count.
+        pods = await asyncio.to_thread(
+            self._core_v1_api.list_namespaced_pod,
+            namespace=namespace,
+            label_selector=f"batch.kubernetes.io/controller-uid={job.metadata.uid}",
+            _request_timeout=_REQUEST_TIMEOUT,
+        )
+        # A short-lived Pod may finish between polls, before the Job controller
+        # publishes the Complete condition.
+        return any(
+            getattr(pod.status, "phase", None) in ("Running", "Succeeded")
+            for pod in pods.items
+        )
 
     async def _wait_until_done(self, handle: K8sJobHandle) -> K8sJobCompletion:
-        """Poll the Job's status until a terminal condition appears. Raises
-        CancelledError on deletion, TimeoutError on deadline."""
+        """Fail stalled startup without extending the overall completion deadline."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._done_timeout
+        start = (
+            handle.unsuspended_at if handle.unsuspended_at is not None else loop.time()
+        )
+        deadline = start + self._done_timeout
+        startup_deadline = start + self._startup_timeout
+        started = False
         while True:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError("k8s job deleted")
@@ -188,6 +220,7 @@ class K8sJobRuntime(RuntimeBase):
                     self._batch_v1_api.read_namespaced_job_status,
                     name=handle.job_name,
                     namespace=handle.namespace,
+                    _request_timeout=_REQUEST_TIMEOUT,
                 )
             except ApiException as exc:
                 if exc.status == 404:
@@ -201,9 +234,24 @@ class K8sJobRuntime(RuntimeBase):
                     reason=getattr(cond, "reason", "") or cond.type,
                     message=getattr(cond, "message", "") or "",
                 )
-            if loop.time() >= deadline:
+            if not started and not self._stop_requested.is_set():
+                started = await self._pod_started(k8s_job, handle.namespace)
+            if self._stop_requested.is_set():
+                raise asyncio.CancelledError("k8s job deleted")
+            now = loop.time()
+            if now >= deadline:
                 raise TimeoutError(f"k8s job {handle.job_name} did not finish in time")
-            await asyncio.sleep(self._poll_interval)
+            if not started and now >= startup_deadline:
+                return K8sJobCompletion(
+                    succeeded=False,
+                    reason="PodStartupTimeout",
+                    message=(
+                        f"No Pod for Job {handle.namespace}/{handle.job_name} "
+                        f"started within {self._startup_timeout:g} seconds"
+                    ),
+                )
+            next_deadline = deadline if started else min(startup_deadline, deadline)
+            await asyncio.sleep(min(self._poll_interval, next_deadline - now))
 
     # ── self-hosting driver hooks ────────────────────────────────────────
 
@@ -239,6 +287,7 @@ class K8sJobRuntime(RuntimeBase):
                 name=handle.job_name,
                 namespace=handle.namespace,
                 propagation_policy="Foreground",
+                _request_timeout=_REQUEST_TIMEOUT,
             )
         except ApiException as exc:
             if exc.status != 404:
